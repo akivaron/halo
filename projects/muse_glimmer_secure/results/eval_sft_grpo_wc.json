@@ -1,0 +1,43 @@
+{
+  "model": "/mnt/halo/muse_secure/checkpoints/sft-merged",
+  "adapter": "/mnt/halo/muse_secure/checkpoints/sft-then-grpo-wc/checkpoint-95",
+  "eval_samples": 80,
+  "seeds": [
+    0,
+    1,
+    2
+  ],
+  "mean_score": 0.9651,
+  "mean_clean_security_rate": 0.8125,
+  "mean_syntax_pass_rate": 0.9958,
+  "mean_code_tag_rate": 1.0,
+  "per_seed": {
+    "0": {
+      "count": 80,
+      "mean_score": 0.9672,
+      "code_tag_rate": 1.0,
+      "syntax_pass_rate": 0.9875,
+      "no_repetition_rate": 0.9375,
+      "clean_security_rate": 0.8125,
+      "mean_security_score": 0.9531
+    },
+    "1": {
+      "count": 80,
+      "mean_score": 0.9613,
+      "code_tag_rate": 1.0,
+      "syntax_pass_rate": 1.0,
+      "no_repetition_rate": 0.8625,
+      "clean_security_rate": 0.8,
+      "mean_security_score": 0.95
+    },
+    "2": {
+      "count": 80,
+      "mean_score": 0.9669,
+      "code_tag_rate": 1.0,
+      "syntax_pass_rate": 1.0,
+      "no_repetition_rate": 0.8875,
+      "clean_security_rate": 0.825,
+      "mean_security_score": 0.9563
+    }
+  }
+}
