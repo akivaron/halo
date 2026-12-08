@@ -118,11 +118,15 @@ def _start_vllm(adapter_path: str = "") -> tuple[subprocess.Popen[str], str]:
         cmd.extend(["--enable-lora", "--max-lora-rank", "64", "--lora-modules", f"trained={adapter_path}"])
         served_model = "trained"
 
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    log_path = Path("/mnt/halo/tmp/vllm.log")
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_file = log_path.open("w", encoding="utf-8")
+    proc = subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT)
     deadline = time.time() + 600
     while time.time() < deadline:
         if proc.poll() is not None:
-            out = proc.stdout.read() if proc.stdout else ""
+            log_file.close()
+            out = log_path.read_text(encoding="utf-8", errors="replace")
             raise RuntimeError(f"vLLM exited early with code {proc.returncode}:\n{out[-4000:]}")
         try:
             with urllib.request.urlopen("http://127.0.0.1:8000/health", timeout=2) as resp:
@@ -137,6 +141,7 @@ def _start_vllm(adapter_path: str = "") -> tuple[subprocess.Popen[str], str]:
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait(timeout=10)
+    log_file.close()
     raise RuntimeError("Timed out waiting for vLLM server to report healthy")
 
 
@@ -198,7 +203,7 @@ def generate_rollouts(
     adapter_path: str = "",
     num_generations: int = 4,
     max_prompts: int = 0,
-    max_new_tokens: int = 4096,
+    max_new_tokens: int = 3072,
     out_name: str = "rollouts_base.jsonl",
 ) -> str:
     """Generate N completions per training prompt using batched vLLM on 1x H200."""
@@ -211,7 +216,7 @@ def generate_rollouts(
     if max_prompts > 0:
         rows = rows[:max_prompts]
 
-    efforts = ["low", "low", "medium", "high"]
+    efforts = ["low", "low", "medium", "medium"]
     proc, served_model = _start_vllm(adapter_path=adapter_path)
     try:
         results: list[list[list[dict[str, str]]]] = [[] for _ in range(len(rows))]
@@ -227,26 +232,34 @@ def generate_rollouts(
                 "seed": 1000 * i + g,
                 "chat_template_kwargs": {"reasoning_effort": effort},
             }
-            req = urllib.request.Request(
-                "http://127.0.0.1:8000/v1/chat/completions",
-                data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=300) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            text = data["choices"][0]["message"].get("content") or ""
-            return i, g, text
+            for attempt in range(2):
+                try:
+                    req = urllib.request.Request(
+                        "http://127.0.0.1:8000/v1/chat/completions",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=180) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                    text = data["choices"][0]["message"].get("content") or ""
+                    return i, g, text
+                except Exception as exc:
+                    if attempt == 1:
+                        print(f"[rollouts] warn prompt={i} g={g} failed: {exc}", flush=True)
+                        return i, g, ""
+                    time.sleep(2)
+            return i, g, ""
 
         total = len(rows) * num_generations
         done = 0
-        with ThreadPoolExecutor(max_workers=48) as pool:
+        with ThreadPoolExecutor(max_workers=16) as pool:
             futs = [pool.submit(_gen_one, i, g) for i in range(len(rows)) for g in range(num_generations)]
             for fut in as_completed(futs):
                 i, _g, text = fut.result()
                 results[i].append([{"role": "assistant", "content": text}])
                 done += 1
-                if done % 50 == 0 or done == total:
+                if done % 25 == 0 or done == total:
                     print(f"[rollouts] {done}/{total} completions generated", flush=True)
 
         with out_path.open("w", encoding="utf-8") as f:
@@ -374,7 +387,7 @@ def run_eval(
             cmd.extend(["--adapter", adapter_path])
         if max_samples > 0:
             cmd.extend(["--max_samples", str(max_samples)])
-        cmd.extend(["--concurrency", "48"])
+        cmd.extend(["--concurrency", "20"])
         subprocess.run(cmd, check=True)
         volume.commit()
     finally:
