@@ -63,6 +63,7 @@ vllm_image = (
     modal.Image.from_registry("public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0")
     .entrypoint([])
     .run_commands(f"python3 -m pip install --no-cache-dir 'modal=={modal.__version__}'")
+    .run_commands("ln -sf $(which python3) /usr/local/bin/python && python --version")
     .env(
         {
             "VLLM_SERVER_DEV_MODE": "0",
@@ -131,7 +132,21 @@ def _start_vllm(adapter_path: str = "") -> tuple[subprocess.Popen[str], str]:
         except Exception:
             time.sleep(3)
     proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=10)
     raise RuntimeError("Timed out waiting for vLLM server to report healthy")
+
+
+def _stop_vllm(proc: subprocess.Popen[str]) -> None:
+    proc.terminate()
+    try:
+        proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=10)
 
 
 @app.function(image=train_image, cpu=4, memory=16384, volumes={"/mnt/halo": volume}, secrets=SECRETS, timeout=1800)
@@ -183,7 +198,7 @@ def generate_rollouts(
     adapter_path: str = "",
     num_generations: int = 4,
     max_prompts: int = 0,
-    max_new_tokens: int = 3072,
+    max_new_tokens: int = 4096,
     out_name: str = "rollouts_base.jsonl",
 ) -> str:
     """Generate N completions per training prompt using batched vLLM on 1x H200."""
@@ -196,11 +211,13 @@ def generate_rollouts(
     if max_prompts > 0:
         rows = rows[:max_prompts]
 
+    efforts = ["low", "low", "medium", "high"]
     proc, served_model = _start_vllm(adapter_path=adapter_path)
     try:
         results: list[list[list[dict[str, str]]]] = [[] for _ in range(len(rows))]
 
         def _gen_one(i: int, g: int) -> tuple[int, int, str]:
+            effort = efforts[g % len(efforts)]
             payload = {
                 "model": served_model,
                 "messages": rows[i]["prompt"],
@@ -208,6 +225,7 @@ def generate_rollouts(
                 "temperature": 0.8,
                 "top_p": 0.95,
                 "seed": 1000 * i + g,
+                "chat_template_kwargs": {"reasoning_effort": effort},
             }
             req = urllib.request.Request(
                 "http://127.0.0.1:8000/v1/chat/completions",
@@ -222,7 +240,7 @@ def generate_rollouts(
 
         total = len(rows) * num_generations
         done = 0
-        with ThreadPoolExecutor(max_workers=24) as pool:
+        with ThreadPoolExecutor(max_workers=48) as pool:
             futs = [pool.submit(_gen_one, i, g) for i in range(len(rows)) for g in range(num_generations)]
             for fut in as_completed(futs):
                 i, _g, text = fut.result()
@@ -234,11 +252,10 @@ def generate_rollouts(
         with out_path.open("w", encoding="utf-8") as f:
             for i, row in enumerate(rows):
                 f.write(json.dumps({"prompt": row["prompt"], "completions": results[i]}, ensure_ascii=False) + "\n")
+        volume.commit()
     finally:
-        proc.terminate()
-        proc.wait(timeout=30)
+        _stop_vllm(proc)
 
-    volume.commit()
     return str(out_path)
 
 
@@ -357,12 +374,12 @@ def run_eval(
             cmd.extend(["--adapter", adapter_path])
         if max_samples > 0:
             cmd.extend(["--max_samples", str(max_samples)])
+        cmd.extend(["--concurrency", "48"])
         subprocess.run(cmd, check=True)
+        volume.commit()
     finally:
-        proc.terminate()
-        proc.wait(timeout=30)
+        _stop_vllm(proc)
 
-    volume.commit()
     return out_path.read_text(encoding="utf-8")
 
 
