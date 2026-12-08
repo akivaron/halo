@@ -343,7 +343,7 @@ def run_offline_grpo(
     _ensure_dirs()
     os.chdir("/workspace")
     base_cfg = Path("projects/muse_glimmer_secure/configs/offline_grpo_lora.yaml").read_text(encoding="utf-8")
-    run_cfg = Path("/mnt/halo/tmp/offline_grpo_run.yaml")
+    run_cfg = Path("/tmp/offline_grpo_run.yaml")
     run_cfg.write_text(
         base_cfg.replace("/mnt/halo/muse_secure/data/grpo_wc_combined.jsonl", dataset_path),
         encoding="utf-8",

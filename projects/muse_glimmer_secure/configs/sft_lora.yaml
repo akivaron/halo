@@ -28,7 +28,7 @@ gradient_checkpointing_kwargs:
   use_reentrant: false
 learning_rate: 8.0e-05
 lr_scheduler_type: cosine
-warmup_ratio: 0.1
+warmup_steps: 3
 max_grad_norm: 1.0
 seed: 42
 
