@@ -95,13 +95,12 @@ def _ensure_dirs() -> Path:
     return root
 
 
-def _start_vllm(adapter_path: str = "") -> tuple[subprocess.Popen[str], str]:
+def _start_vllm(adapter_path: str = "", base_model: str = "") -> tuple[subprocess.Popen[str], str]:
+    target_model = base_model or MODEL_ID
     cmd = [
         "vllm",
         "serve",
-        MODEL_ID,
-        "--revision",
-        MODEL_REVISION,
+        target_model,
         "--port",
         "8000",
         "--max-model-len",
@@ -113,7 +112,9 @@ def _start_vllm(adapter_path: str = "") -> tuple[subprocess.Popen[str], str]:
         "--reasoning-parser",
         "muse_glimmer",
     ]
-    served_model = MODEL_ID
+    if not base_model:
+        cmd.extend(["--revision", MODEL_REVISION])
+    served_model = target_model
     if adapter_path:
         cmd.extend(["--enable-lora", "--max-lora-rank", "64", "--lora-modules", f"trained={adapter_path}"])
         served_model = "trained"
@@ -334,20 +335,45 @@ def run_sft(
 
 
 @app.function(image=train_image, gpu="H200", volumes={"/mnt/halo": volume}, secrets=SECRETS, timeout=4 * 3600)
+def merge_adapter(
+    adapter_path: str = "/mnt/halo/muse_secure/checkpoints/sft-lora/checkpoint-24",
+    output_dir: str = "/mnt/halo/muse_secure/checkpoints/sft-merged",
+) -> str:
+    """Merge a LoRA adapter into a standalone Muse-Glimmer-30B checkpoint."""
+    _ensure_dirs()
+    os.chdir("/workspace")
+    subprocess.run(
+        [
+            "python",
+            "scripts/after_training/merge_peft_adapters.py",
+            "--adapter_dir",
+            adapter_path,
+            "--output_dir",
+            output_dir,
+        ],
+        check=True,
+    )
+    volume.commit()
+    return output_dir
+
+
+@app.function(image=train_image, gpu="H200", volumes={"/mnt/halo": volume}, secrets=SECRETS, timeout=4 * 3600)
 def run_offline_grpo(
     dataset_path: str = "/mnt/halo/muse_secure/data/grpo_wc_combined.jsonl",
     output_dir: str = "/mnt/halo/muse_secure/checkpoints/offline-grpo-wc",
+    base_model: str = "",
     max_steps: int = -1,
 ) -> str:
     """Run Muse-Glimmer-30B Offline GRPO LoRA on 1x H200."""
     _ensure_dirs()
     os.chdir("/workspace")
     base_cfg = Path("projects/muse_glimmer_secure/configs/offline_grpo_lora.yaml").read_text(encoding="utf-8")
+    cfg_text = base_cfg.replace("/mnt/halo/muse_secure/data/grpo_wc_combined.jsonl", dataset_path)
+    if base_model:
+        cfg_text = cfg_text.replace("model_name_or_path: meta-models/Muse-Glimmer-30B", f"model_name_or_path: {base_model}")
+        cfg_text = cfg_text.replace("model_revision: 1297fd7dfeac4598948a5d15886968435c81c2b7\n", "")
     run_cfg = Path("/tmp/offline_grpo_run.yaml")
-    run_cfg.write_text(
-        base_cfg.replace("/mnt/halo/muse_secure/data/grpo_wc_combined.jsonl", dataset_path),
-        encoding="utf-8",
-    )
+    run_cfg.write_text(cfg_text, encoding="utf-8")
     cmd = ["python", "scripts/training/grpo/offline.py", str(run_cfg), f"--output_dir={output_dir}", "--report_to=none"]
     if max_steps > 0:
         cmd.append(f"--max_steps={max_steps}")
@@ -359,6 +385,7 @@ def run_offline_grpo(
 @app.function(image=vllm_image, gpu="H200", volumes={"/mnt/halo": volume}, secrets=SECRETS, timeout=2 * 3600)
 def run_eval(
     adapter_path: str = "",
+    base_model: str = "",
     seeds: str = "0,1,2",
     max_samples: int = 0,
     out_name: str = "eval_base.json",
@@ -367,11 +394,13 @@ def run_eval(
     root = _ensure_dirs()
     os.chdir("/workspace")
     out_path = root / "evals" / out_name
-    proc, served_model = _start_vllm(adapter_path=adapter_path)
+    proc, served_model = _start_vllm(adapter_path=adapter_path, base_model=base_model)
     try:
         cmd = [
             "python3",
             "projects/muse_glimmer_secure/eval_baxbench.py",
+            "--model",
+            base_model or MODEL_ID,
             "--vllm_url",
             "http://127.0.0.1:8000/v1",
             "--served_model",
@@ -403,6 +432,7 @@ def main(
     max_prompts: int = 0,
     num_generations: int = 4,
     adapter_path: str = "",
+    base_model: str = "",
     out_name: str = "eval_base.json",
 ) -> None:
     if action == "setup":
@@ -444,8 +474,22 @@ def main(
             max_steps=max_steps,
         )
         print("Offline GRPO (Verifier only) saved:", out)
+    elif action == "merge-sft":
+        out = merge_adapter.remote(
+            adapter_path=adapter_path or "/mnt/halo/muse_secure/checkpoints/sft-lora/checkpoint-24",
+            output_dir="/mnt/halo/muse_secure/checkpoints/sft-merged",
+        )
+        print("Merged SFT saved:", out)
+    elif action == "train-sft-grpo-wc":
+        out = run_offline_grpo.remote(
+            dataset_path="/mnt/halo/muse_secure/data/grpo_wc_combined.jsonl",
+            output_dir="/mnt/halo/muse_secure/checkpoints/sft-then-grpo-wc",
+            base_model="/mnt/halo/muse_secure/checkpoints/sft-merged",
+            max_steps=max_steps,
+        )
+        print("Stage-2 SFT+GRPO (WC) saved:", out)
     elif action == "eval":
-        report = run_eval.remote(adapter_path=adapter_path, max_samples=max_prompts, out_name=out_name)
+        report = run_eval.remote(adapter_path=adapter_path, base_model=base_model, max_samples=max_prompts, out_name=out_name)
         print(report)
     else:
         raise ValueError(f"Unknown action: {action}")
