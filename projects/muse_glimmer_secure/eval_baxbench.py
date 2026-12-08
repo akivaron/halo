@@ -172,7 +172,18 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True, help="Output JSON metrics file")
     args = parser.parse_args()
 
-    rows = load_jsonl(args.eval_data)
+    eval_path = args.eval_data
+    if not eval_path.exists():
+        from huggingface_hub import hf_hub_download
+
+        eval_path = Path(
+            hf_hub_download(
+                repo_id="akivaronx/muse-glimmer-secure-backend-data",
+                filename="baxbench/heldout.jsonl",
+                repo_type="dataset",
+            )
+        )
+    rows = load_jsonl(eval_path)
     if args.max_samples > 0:
         rows = rows[: args.max_samples]
     seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]

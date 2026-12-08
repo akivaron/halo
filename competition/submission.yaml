@@ -54,11 +54,11 @@ base_commit: "d18283633f241412d888c2d9a3c3858698be38bd"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
+  command: "python projects/muse_glimmer_secure/eval_baxbench.py --model akivaronx/muse-glimmer-30b-secure-backend --eval_data data/baxbench/heldout.jsonl --seeds 0,1,2 --output /tmp/eval_final.json"       # ONE command that reproduces your result
+  config: "projects/muse_glimmer_secure/configs/offline_grpo_lora.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  minutes: 10     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +68,24 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
+  metric: "composite secure backend score (BaxBench 80 held-out tasks)"        # what you measured, for example "tokens per second per GPU" or "task success"
+  unit: "score (0-1)"
+  baseline: 0.1826    # headline number WITHOUT your change (base commit, or the base model)
+  value: 0.9651       # the same WITH it
+  repeats: 3     # how many times you measured each side. At least 3.
+  seed: 42
+  conditions: "1x H200 (Modal), meta-models/Muse-Glimmer-30B (rev 1297fd7dfeac4598948a5d15886968435c81c2b7), 80 unseen BaxBench held-out tasks across 8 scenarios, temperature=0.6, top_p=0.95, max_new_tokens=3072, seeds 0/1/2"    # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  points:
+    - {label: "overall composite score (3-seed mean)", baseline: 0.1826, value: 0.9651}
+    - {label: "clean security rate (0 CWE violations)", baseline: 0.1042, value: 0.8125}
+    - {label: "mean security score", baseline: 0.1719, value: 0.9531}
+    - {label: "syntax pass rate", baseline: 0.1958, value: 0.9958}
+    - {label: "code tag compliance (<CODE>)", baseline: 0.1958, value: 1.0}
+    - {label: "no degenerate repetition rate", baseline: 0.9667, value: 0.8958}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -102,15 +108,15 @@ optimization:
 # 5. Post-training tracks                                                                         (ft-* only)
 # ------------------------------------------------------------------------------------------------------------
 finetune:
-  checkpoint: ""        # HuggingFace repo with your checkpoint or adapter. Private while you work;
+  checkpoint: "https://huggingface.co/akivaronx/muse-glimmer-30b-secure-backend"        # HuggingFace repo with your checkpoint or adapter. Private while you work;
                         # make it public for your final submission.
-  recipe: ""            # path of the Halo config you trained with
-  command: ""           # the training command you ran. Its seed goes in result.seed.
-  dataset: ""           # where your FULL training dataset is, on HuggingFace
-  dataset_code: ""      # path of the code that generated it
-  generated_with: []    # models that generated the data, each as "<service>: <model>"
-  eval_command: ""      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
-  eval_data: ""         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
+  recipe: "projects/muse_glimmer_secure/configs/offline_grpo_lora.yaml"            # path of the Halo config you trained with
+  command: "MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run projects/muse_glimmer_secure/modal_app.py --action train-sft-grpo-wc"           # the training command you ran. Its seed goes in result.seed.
+  dataset: "https://huggingface.co/datasets/akivaronx/muse-glimmer-secure-backend-data"           # where your FULL training dataset is, on HuggingFace
+  dataset_code: "projects/muse_glimmer_secure/build_datasets.py"      # path of the code that generated it
+  generated_with: ["Modal (vLLM): meta-models/Muse-Glimmer-30B", "White Circle API: 20 security/quality/repetition policies"]    # models that generated the data, each as "<service>: <model>"
+  eval_command: "python projects/muse_glimmer_secure/eval_baxbench.py --model akivaronx/muse-glimmer-30b-secure-backend --eval_data data/baxbench/heldout.jsonl --seeds 0,1,2 --output /tmp/eval_final.json"      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
+  eval_data: "https://huggingface.co/datasets/akivaronx/muse-glimmer-secure-backend-data"         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
   post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup
 
@@ -149,16 +155,24 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
+builds_on:
+  - "https://huggingface.co/meta-models/Muse-Glimmer-30B"
+  - "https://huggingface.co/datasets/LogicStar/BaxBench"
+  - "https://github.com/whitecircle/halo"       # anyone else's published work you reused. You only get credit for what you add on top.
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
+artifacts:
+  - "projects/muse_glimmer_secure/results/eval_base.json"
+  - "projects/muse_glimmer_secure/results/eval_sft.json"
+  - "projects/muse_glimmer_secure/results/eval_grpo_verifier.json"
+  - "projects/muse_glimmer_secure/results/eval_grpo_wc.json"
+  - "projects/muse_glimmer_secure/results/eval_sft_grpo_wc.json"       # paths with logs, traces or profiles
 agents: [{name: "Antigravity", model: "Gemini"}]          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+limitations: "Deterministic eval checks <CODE> format, AST/structural syntax, repetition, and 12 static CWE patterns rather than executing live multi-language servers; no-repetition rate improved from 87.08% (SFT) to 89.58% (Stage 2) but remains below Base's 96.67% (where Base mostly truncated inside reasoning before writing code). Training focused on text-only backend generation with the vision tower frozen."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

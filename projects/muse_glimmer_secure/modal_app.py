@@ -358,6 +358,116 @@ def merge_adapter(
 
 
 @app.function(image=train_image, gpu="H200", volumes={"/mnt/halo": volume}, secrets=SECRETS, timeout=4 * 3600)
+def publish_to_hf(hf_user: str = "akivaronx") -> dict[str, str]:
+    """Merge Stage-2 LoRA into standalone checkpoint and upload model + full datasets to HuggingFace."""
+    from huggingface_hub import HfApi
+
+    root = _ensure_dirs()
+    os.chdir("/workspace")
+    final_dir = Path("/mnt/halo/muse_secure/checkpoints/final-merged")
+    if not (final_dir / "config.json").exists():
+        subprocess.run(
+            [
+                "python",
+                "scripts/after_training/merge_peft_adapters.py",
+                "--adapter_dir",
+                "/mnt/halo/muse_secure/checkpoints/sft-then-grpo-wc/checkpoint-95",
+                "--output_dir",
+                str(final_dir),
+            ],
+            check=True,
+        )
+        volume.commit()
+
+    api = HfApi(token=os.environ["HF_TOKEN"])
+    model_repo = f"{hf_user}/muse-glimmer-30b-secure-backend"
+    data_repo = f"{hf_user}/muse-glimmer-secure-backend-data"
+
+    api.create_repo(repo_id=model_repo, repo_type="model", exist_ok=True, private=False)
+    api.create_repo(repo_id=data_repo, repo_type="dataset", exist_ok=True, private=False)
+
+    model_card = """---
+license: apache-2.0
+base_model: meta-models/Muse-Glimmer-30B
+tags:
+  - halo-competition
+  - white-circle
+  - grpo
+  - sft
+  - muse-glimmer
+  - code-security
+---
+
+# Muse-Glimmer-30B Secure Backend (White Circle Halo Competition)
+
+Built for the **White Circle Halo Competition** (`ft-meta` track, plus `modal`, `white-circle`, and `lovable` partner tracks) by `@akivaron`.
+
+## Method
+Post-trained `meta-models/Muse-Glimmer-30B` (revision `1297fd7dfeac4598948a5d15886968435c81c2b7`) on 1x H200 (Modal) using Halo 1.3.0 in two stages:
+1. **Stage 1 (SFT LoRA):** LM-only LoRA (`r=64`, 728 tensors, keeping vision tower frozen) on White Circle-curated BaxBench backend solutions.
+2. **Stage 2 (Offline GRPO LoRA):** On-policy SFT rollouts scored with **20 White Circle policies** (15 security, 4 quality, 1 repetition) + deterministic syntax/CWE verifier (`use_chunked_grpo_logprobs: true`, live PEFT KL reference `kl_beta=0.02`, `loss_type: dapo`).
+
+## Held-Out Results (80 Unseen Scenarios x 3 Seeds = 240 Generations)
+
+| Model | Overall Score | Clean Security Rate | Syntax Pass | No Repetition |
+|---|---:|---:|---:|---:|
+| Base `Muse-Glimmer-30B` | 0.1826 | 10.42% | 19.58% | 96.67% |
+| Offline GRPO (Verifier, no SFT) | 0.3366 | 24.58% | 35.42% | 95.83% |
+| Offline GRPO (Verifier + WC, no SFT) | 0.3256 | 25.00% | 33.75% | 96.67% |
+| Stage 1: SFT LoRA (WC-curated) | 0.9584 | 77.50% | 100.00% | 87.08% |
+| **Stage 2: SFT -> Offline GRPO (20 WC Policies)** | **0.9651** | **81.25%** | **99.58%** | **89.58%** |
+"""
+    (final_dir / "README.md").write_text(model_card, encoding="utf-8")
+
+    print(f"[hf] Uploading merged model to {model_repo}...", flush=True)
+    api.upload_folder(
+        folder_path=str(final_dir),
+        repo_id=model_repo,
+        repo_type="model",
+        commit_message="Upload Stage-2 merged Muse-Glimmer-30B Secure Backend checkpoint for White Circle Halo Competition",
+    )
+
+    data_card = """---
+license: mit
+tags:
+  - halo-competition
+  - white-circle
+  - baxbench
+  - grpo
+  - sft
+---
+
+# Muse-Glimmer-30B Secure Backend Training & Eval Datasets (White Circle Halo Competition)
+
+Created for the **White Circle Halo Competition** (`ft-meta`) by `@akivaron`.
+
+Derived from `LogicStar/BaxBench` (MIT) with strict scenario-level separation (`dropped_overlap: 0`):
+- `baxbench/train.jsonl` — 200 single-file backend tasks across 20 training scenarios
+- `baxbench/heldout.jsonl` — 80 single-file backend tasks across 8 unseen held-out scenarios
+- `sft_train.jsonl` — 200 curated high-scoring solutions for Stage-1 SFT LoRA
+- `grpo_verifier_only.jsonl` — 200 prompt groups scored with deterministic verifier only (ablation control)
+- `grpo_wc_combined.jsonl` — 200 prompt groups scored with deterministic verifier + 20 White Circle policies
+- `wc_scored_rollouts_base.jsonl` & `wc_scored_rollouts_sft.jsonl` — raw White Circle API scored rollouts (Round 1 & Stage 2)
+"""
+    data_dir = root / "data"
+    (data_dir / "README.md").write_text(data_card, encoding="utf-8")
+
+    print(f"[hf] Uploading datasets to {data_repo}...", flush=True)
+    api.upload_folder(
+        folder_path=str(data_dir),
+        repo_id=data_repo,
+        repo_type="dataset",
+        ignore_patterns=["whitecircle_rewards.yaml"],
+        commit_message="Upload full training, rollout, and held-out datasets for White Circle Halo Competition",
+    )
+
+    return {
+        "model_url": f"https://huggingface.co/{model_repo}",
+        "dataset_url": f"https://huggingface.co/{data_repo}",
+    }
+
+
+@app.function(image=train_image, gpu="H200", volumes={"/mnt/halo": volume}, secrets=SECRETS, timeout=4 * 3600)
 def run_offline_grpo(
     dataset_path: str = "/mnt/halo/muse_secure/data/grpo_wc_combined.jsonl",
     output_dir: str = "/mnt/halo/muse_secure/checkpoints/offline-grpo-wc",
@@ -488,6 +598,9 @@ def main(
             max_steps=max_steps,
         )
         print("Stage-2 SFT+GRPO (WC) saved:", out)
+    elif action == "publish-hf":
+        res = publish_to_hf.remote(hf_user=out_name if out_name != "eval_base.json" else "akivaronx")
+        print("Published to HuggingFace:", json.dumps(res, indent=2))
     elif action == "eval":
         report = run_eval.remote(adapter_path=adapter_path, base_model=base_model, max_samples=max_prompts, out_name=out_name)
         print(report)
