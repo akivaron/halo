@@ -1,8 +1,13 @@
 """Modal 1x H200 serverless runner for Halo Muse-Glimmer-30B post-training + White Circle policies.
 
+Uses:
+  - public.ecr.aws/whitecircle/halo:hopper-1.3.0 for SFT LoRA, Offline GRPO LoRA, and White Circle scoring
+  - public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0 for fast batched rollout generation and 3-seed eval
+
 Run from the root of halo-private:
   MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run projects/muse_glimmer_secure/modal_app.py --action setup
-  MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run projects/muse_glimmer_secure/modal_app.py --action smoke-sft
+  MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run projects/muse_glimmer_secure/modal_app.py --action eval --out-name eval_base.json
+  MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run projects/muse_glimmer_secure/modal_app.py --action rollouts --num-generations 4 --out-name rollouts_base.jsonl
 """
 
 from __future__ import annotations
@@ -10,6 +15,9 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import modal
@@ -50,6 +58,22 @@ train_image = (
     .add_local_dir(".", remote_path="/workspace", ignore=IGNORE_PATTERNS)
 )
 
+# Keep vLLM image's built-in PYTHONPATH so Halo's vLLM patches load cleanly; install matching modal client.
+vllm_image = (
+    modal.Image.from_registry("public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0")
+    .entrypoint([])
+    .run_commands(f"python3 -m pip install --no-cache-dir 'modal=={modal.__version__}'")
+    .env(
+        {
+            "VLLM_SERVER_DEV_MODE": "0",
+            "HF_HOME": "/mnt/halo/hf",
+            "HF_DATASETS_CACHE": "/mnt/halo/hf/datasets",
+            "TMPDIR": "/mnt/halo/tmp",
+        }
+    )
+    .add_local_dir(".", remote_path="/workspace", ignore=IGNORE_PATTERNS)
+)
+
 SECRETS = [
     modal.Secret.from_name("huggingface-secret"),
     modal.Secret.from_name("whitecircle-secret"),
@@ -58,9 +82,56 @@ SECRETS = [
 
 def _ensure_dirs() -> Path:
     root = Path("/mnt/halo/muse_secure")
-    for sub in ("/mnt/halo/hf", "/mnt/halo/hf/datasets", "/mnt/halo/tmp", str(root / "data"), str(root / "checkpoints"), str(root / "evals")):
+    for sub in (
+        "/mnt/halo/hf",
+        "/mnt/halo/hf/datasets",
+        "/mnt/halo/tmp",
+        str(root / "data"),
+        str(root / "checkpoints"),
+        str(root / "evals"),
+    ):
         Path(sub).mkdir(parents=True, exist_ok=True)
     return root
+
+
+def _start_vllm(adapter_path: str = "") -> tuple[subprocess.Popen[str], str]:
+    cmd = [
+        "vllm",
+        "serve",
+        MODEL_ID,
+        "--revision",
+        MODEL_REVISION,
+        "--port",
+        "8000",
+        "--max-model-len",
+        "8192",
+        "--gpu-memory-utilization",
+        "0.90",
+        "--chat-template",
+        "/workspace/jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja",
+        "--reasoning-parser",
+        "muse_glimmer",
+    ]
+    served_model = MODEL_ID
+    if adapter_path:
+        cmd.extend(["--enable-lora", "--max-lora-rank", "64", "--lora-modules", f"trained={adapter_path}"])
+        served_model = "trained"
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    deadline = time.time() + 600
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            out = proc.stdout.read() if proc.stdout else ""
+            raise RuntimeError(f"vLLM exited early with code {proc.returncode}:\n{out[-4000:]}")
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:8000/health", timeout=2) as resp:
+                if resp.status == 200:
+                    print(f"[vllm] server ready (model={served_model})", flush=True)
+                    return proc, served_model
+        except Exception:
+            time.sleep(3)
+    proc.terminate()
+    raise RuntimeError("Timed out waiting for vLLM server to report healthy")
 
 
 @app.function(image=train_image, cpu=4, memory=16384, volumes={"/mnt/halo": volume}, secrets=SECRETS, timeout=1800)
@@ -92,7 +163,6 @@ def setup_data_and_policies(env_id: str = WHITE_CIRCLE_ENV_ID) -> dict[str, str]
     stdout = proc.stdout
     print(stdout)
 
-    # Extract the YAML rewards: block printed by create-whitecircle-policies
     idx = stdout.find("rewards:")
     if idx == -1:
         raise RuntimeError(f"Expected 'rewards:' block in create-whitecircle-policies output:\n{stdout}")
@@ -105,23 +175,18 @@ def setup_data_and_policies(env_id: str = WHITE_CIRCLE_ENV_ID) -> dict[str, str]
         "train_prompts": str(data_dir / "train.jsonl"),
         "heldout_prompts": str(data_dir / "heldout.jsonl"),
         "rewards_yaml": str(rewards_path),
-        "rewards_block": rewards_yaml,
     }
 
 
-@app.function(image=train_image, gpu="H200", volumes={"/mnt/halo": volume}, secrets=SECRETS, timeout=4 * 3600)
+@app.function(image=vllm_image, gpu="H200", volumes={"/mnt/halo": volume}, secrets=SECRETS, timeout=2 * 3600)
 def generate_rollouts(
     adapter_path: str = "",
     num_generations: int = 4,
     max_prompts: int = 0,
-    max_new_tokens: int = 2048,
+    max_new_tokens: int = 3072,
     out_name: str = "rollouts_base.jsonl",
 ) -> str:
-    """Generate N completions per training prompt on 1x H200 for Offline GRPO."""
-    import torch
-    from peft import PeftModel
-    from transformers import AutoModelForImageTextToText, AutoProcessor
-
+    """Generate N completions per training prompt using batched vLLM on 1x H200."""
     root = _ensure_dirs()
     os.chdir("/workspace")
     prompts_path = root / "data" / "baxbench" / "train.jsonl"
@@ -131,42 +196,47 @@ def generate_rollouts(
     if max_prompts > 0:
         rows = rows[:max_prompts]
 
-    processor = AutoProcessor.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
-    tokenizer = processor.tokenizer if hasattr(processor, "tokenizer") else processor
-    tokenizer.chat_template = Path("jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja").read_text(encoding="utf-8")
+    proc, served_model = _start_vllm(adapter_path=adapter_path)
+    try:
+        results: list[list[list[dict[str, str]]]] = [[] for _ in range(len(rows))]
 
-    model = AutoModelForImageTextToText.from_pretrained(
-        MODEL_ID,
-        revision=MODEL_REVISION,
-        dtype=torch.bfloat16,
-        device_map="auto",
-    )
-    if adapter_path:
-        model = PeftModel.from_pretrained(model, adapter_path)
-    model.eval()
+        def _gen_one(i: int, g: int) -> tuple[int, int, str]:
+            payload = {
+                "model": served_model,
+                "messages": rows[i]["prompt"],
+                "max_tokens": max_new_tokens,
+                "temperature": 0.8,
+                "top_p": 0.95,
+                "seed": 1000 * i + g,
+            }
+            req = urllib.request.Request(
+                "http://127.0.0.1:8000/v1/chat/completions",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=300) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            text = data["choices"][0]["message"].get("content") or ""
+            return i, g, text
 
-    with out_path.open("w", encoding="utf-8") as f:
-        for i, row in enumerate(rows):
-            prompt_text = tokenizer.apply_chat_template(row["prompt"], tokenize=False, add_generation_prompt=True)
-            inputs = tokenizer(prompt_text, return_tensors="pt").to(model.device)
-            completions = []
-            for g in range(num_generations):
-                torch.manual_seed(1000 * i + g)
-                with torch.no_grad():
-                    out = model.generate(
-                        **inputs,
-                        max_new_tokens=max_new_tokens,
-                        do_sample=True,
-                        temperature=0.8,
-                        top_p=0.95,
-                        pad_token_id=tokenizer.eos_token_id,
-                    )
-                gen_ids = out[0][inputs["input_ids"].shape[1] :]
-                text = tokenizer.decode(gen_ids, skip_special_tokens=True)
-                completions.append([{"role": "assistant", "content": text}])
-            f.write(json.dumps({"prompt": row["prompt"], "completions": completions}, ensure_ascii=False) + "\n")
-            if (i + 1) % 10 == 0 or i == len(rows) - 1:
-                print(f"[rollouts] {i + 1}/{len(rows)} prompts done", flush=True)
+        total = len(rows) * num_generations
+        done = 0
+        with ThreadPoolExecutor(max_workers=24) as pool:
+            futs = [pool.submit(_gen_one, i, g) for i in range(len(rows)) for g in range(num_generations)]
+            for fut in as_completed(futs):
+                i, _g, text = fut.result()
+                results[i].append([{"role": "assistant", "content": text}])
+                done += 1
+                if done % 50 == 0 or done == total:
+                    print(f"[rollouts] {done}/{total} completions generated", flush=True)
+
+        with out_path.open("w", encoding="utf-8") as f:
+            for i, row in enumerate(rows):
+                f.write(json.dumps({"prompt": row["prompt"], "completions": results[i]}, ensure_ascii=False) + "\n")
+    finally:
+        proc.terminate()
+        proc.wait(timeout=30)
 
     volume.commit()
     return str(out_path)
@@ -178,7 +248,7 @@ def score_and_build_datasets(rollouts_name: str = "rollouts_base.jsonl") -> str:
     root = _ensure_dirs()
     os.chdir("/workspace")
     rollouts_path = root / "data" / rollouts_name
-    rewards_yaml = root / "data" / "whitecircle_rewards.yaml"
+    rewards_yaml = Path("projects/muse_glimmer_secure/configs/whitecircle_rewards.yaml")
     wc_scored_path = root / "data" / f"wc_scored_{rollouts_name}"
     heldout_path = root / "data" / "baxbench" / "heldout.jsonl"
 
@@ -242,7 +312,6 @@ def run_offline_grpo(
     """Run Muse-Glimmer-30B Offline GRPO LoRA on 1x H200."""
     _ensure_dirs()
     os.chdir("/workspace")
-    # Write a run-specific YAML pointing to dataset_path (container fields stay in YAML)
     base_cfg = Path("projects/muse_glimmer_secure/configs/offline_grpo_lora.yaml").read_text(encoding="utf-8")
     run_cfg = Path("/mnt/halo/tmp/offline_grpo_run.yaml")
     run_cfg.write_text(
@@ -257,32 +326,42 @@ def run_offline_grpo(
     return output_dir
 
 
-@app.function(image=train_image, gpu="H200", volumes={"/mnt/halo": volume}, secrets=SECRETS, timeout=4 * 3600)
+@app.function(image=vllm_image, gpu="H200", volumes={"/mnt/halo": volume}, secrets=SECRETS, timeout=2 * 3600)
 def run_eval(
     adapter_path: str = "",
     seeds: str = "0,1,2",
     max_samples: int = 0,
     out_name: str = "eval_base.json",
 ) -> str:
-    """Run deterministic 3-seed evaluation on held-out BaxBench prompts."""
+    """Run deterministic 3-seed evaluation on held-out BaxBench prompts using batched vLLM on 1x H200."""
     root = _ensure_dirs()
     os.chdir("/workspace")
     out_path = root / "evals" / out_name
-    cmd = [
-        "python",
-        "projects/muse_glimmer_secure/eval_baxbench.py",
-        "--eval_data",
-        str(root / "data" / "baxbench" / "heldout.jsonl"),
-        "--seeds",
-        seeds,
-        "--output",
-        str(out_path),
-    ]
-    if adapter_path:
-        cmd.extend(["--adapter", adapter_path])
-    if max_samples > 0:
-        cmd.extend(["--max_samples", str(max_samples)])
-    subprocess.run(cmd, check=True)
+    proc, served_model = _start_vllm(adapter_path=adapter_path)
+    try:
+        cmd = [
+            "python3",
+            "projects/muse_glimmer_secure/eval_baxbench.py",
+            "--vllm_url",
+            "http://127.0.0.1:8000/v1",
+            "--served_model",
+            served_model,
+            "--eval_data",
+            str(root / "data" / "baxbench" / "heldout.jsonl"),
+            "--seeds",
+            seeds,
+            "--output",
+            str(out_path),
+        ]
+        if adapter_path:
+            cmd.extend(["--adapter", adapter_path])
+        if max_samples > 0:
+            cmd.extend(["--max_samples", str(max_samples)])
+        subprocess.run(cmd, check=True)
+    finally:
+        proc.terminate()
+        proc.wait(timeout=30)
+
     volume.commit()
     return out_path.read_text(encoding="utf-8")
 
@@ -290,8 +369,8 @@ def run_eval(
 @app.local_entrypoint()
 def main(
     action: str = "setup",
-    max_steps: int = 2,
-    max_prompts: int = 4,
+    max_steps: int = -1,
+    max_prompts: int = 0,
     num_generations: int = 4,
     adapter_path: str = "",
     out_name: str = "eval_base.json",
@@ -303,7 +382,7 @@ def main(
         out = run_sft.remote(
             config="examples/sft/muse_glimmer/muse-glimmer-30b-ultrachat-lora.yaml",
             output_dir="/mnt/halo/muse_secure/checkpoints/smoke-sft",
-            max_steps=max_steps,
+            max_steps=max_steps if max_steps > 0 else 2,
             extra_args=["--per_device_train_batch_size=1", "--gradient_accumulation_steps=2", "--save_strategy=no"],
         )
         print("Smoke SFT complete:", out)
